@@ -5,8 +5,8 @@ Shader "RealtimeGI/GIUpdate"
         _Store ("Store (Prev Frame)", 2D) = "black" {}
         _OccMap ("Static Occlusion (RGB: Albedo, A: Occlusion)", 2D) = "black" {}
         _Init ("Init Flag", Float) = 0
-        _Decay ("Propagation Decay", Range(0.5, 0.99)) = 0.94
-        _BounceBoost ("Bounce Energy Scale", Range(0.5, 2.0)) = 1.15
+        _Decay ("Propagation Decay", Range(0.5, 0.99)) = 0.88
+        _BounceBoost ("Bounce Energy Scale", Range(0.1, 1.5)) = 0.85
     }
     SubShader
     {
@@ -76,7 +76,7 @@ Shader "RealtimeGI/GIUpdate"
                 );
 
                 float4 selfOcc = giPickOcc(_OccMap, v);
-                // Solid geometry interior blocks propagation
+                // Solid geometry interior blocks propagation (alpha = 0 marks solid for trilinear filter)
                 if (selfOcc.a > 0.75)
                     return float4(0.0, 0.0, 0.0, 0.0);
 
@@ -86,43 +86,13 @@ Shader "RealtimeGI/GIUpdate"
                     int3( 0,  0,  1), int3( 0,  0, -1)
                 };
 
-                float3 accL0 = 0.0;
-                float3 accL1 = 0.0;
-
-                [unroll]
-                for (int k = 0; k < 6; k++)
-                {
-                    int3 nv = v + dirs[k];
-                    if (any(nv < 0) || any(nv >= int3(GI_NX, GI_NY, GI_NZ)))
-                        continue;
-
-                    float4 nOcc = giPickOcc(_OccMap, nv);
-                    float transmittance = saturate(1.0 - nOcc.a);
-                    if (transmittance <= 0.001)
-                        continue;
-
-                    float4 nL0 = giPickFrom(_Store, nv, 0);
-                    float4 nL1 = giPickFrom(_Store, nv, 1);
-
-                    // Direction from neighbor to current voxel
-                    float3 d = (float3)(-dirs[k]);
-                    float nLuma = max(giLuma(nL0.rgb), 1e-4);
-                    float3 nDir = nL1.xyz / nLuma;
-                    float nDirLen = length(nDir);
-                    if (nDirLen > 1.0) nDir /= nDirLen;
-
-                    // Forward-biased LPV propagation kernel (stable: 6 * 0.38 * 0.38 * Decay < 1)
-                    float dirWeight = 0.38 + 0.62 * saturate(dot(nDir, d));
-                    float3 flux = nL0.rgb * ((dirWeight * 0.36) * _BounceBoost * transmittance);
-
-                    accL0 += flux;
-                    accL1 += d * giLuma(flux);
-                }
-
-                // Inject dynamic point lights into nearby air voxels
+                // 1. Direct light injection with smooth inverse-square falloff
                 float3 voxelPos = giVoxelCenterWorld(v, _VolumeMin.xyz, _VolumeSize.xyz);
                 float3 voxelSize = _VolumeSize.xyz / float3(GI_NX, GI_NY, GI_NZ);
-                float injectRadius = max(max(voxelSize.x, voxelSize.y), voxelSize.z) * 1.25;
+                float maxVoxel = max(max(voxelSize.x, voxelSize.y), voxelSize.z);
+
+                float3 directL0 = 0.0;
+                float3 directL1 = 0.0;
 
                 int lightCount = (int)_LightCount;
                 for (int li = 0; li < GI_MAX_LIGHTS; li++)
@@ -133,22 +103,97 @@ Shader "RealtimeGI/GIUpdate"
                     float lRange = max(_LightPosRange[li].w, 0.001);
                     float3 lCol = _LightColorInt[li].rgb * _LightColorInt[li].w;
 
+                    float injectRadius = min(lRange, maxVoxel * 3.5);
                     float3 toVoxel = voxelPos - lPos;
                     float dist = length(toVoxel);
-                    if (dist < injectRadius && dist < lRange)
+                    if (dist < injectRadius)
                     {
-                        float atten = saturate(1.0 - dist / injectRadius);
-                        float3 energy = lCol * (atten * atten);
-                        accL0 += energy;
+                        float nd = dist / injectRadius;
+                        float window = saturate(1.0 - nd * nd);
+                        float atten = (window * window) / (1.0 + 0.35 * dist * dist);
+                        float3 energy = lCol * atten;
+                        directL0 += energy;
                         if (dist > 1e-4)
-                            accL1 += (toVoxel / dist) * giLuma(energy);
+                            directL1 += (toVoxel / dist) * giLuma(energy);
                     }
                 }
 
-                // Clamp to keep half-precision stable
-                accL0 = min(accL0 * _Decay, float3(64.0, 64.0, 64.0));
-                accL1 = clamp(accL1 * _Decay, float3(-64.0, -64.0, -64.0), float3(64.0, 64.0, 64.0));
+                // 2. Normalized air propagation + wall-count-averaged secondary bounce
+                float3 airL0 = 0.0;
+                float3 airL1 = 0.0;
+                float  airWeightSum = 0.0;
 
+                float3 wallAlbedoSum = 0.0;
+                float3 wallDirSum = 0.0;
+                int    wallCount = 0;
+
+                [unroll]
+                for (int k = 0; k < 6; k++)
+                {
+                    int3 nv = v + dirs[k];
+                    if (any(nv < 0) || any(nv >= int3(GI_NX, GI_NY, GI_NZ)))
+                        continue;
+
+                    float4 nOcc = giPickOcc(_OccMap, nv);
+                    float3 d = (float3)(-dirs[k]);
+
+                    if (nOcc.a > 0.75)
+                    {
+                        wallAlbedoSum += nOcc.rgb;
+                        wallDirSum += d;
+                        wallCount++;
+                        continue;
+                    }
+
+                    float transmittance = saturate(1.0 - nOcc.a);
+                    if (transmittance <= 0.001)
+                        continue;
+
+                    float4 nL0 = giPickFrom(_Store, nv, 0);
+                    float4 nL1 = giPickFrom(_Store, nv, 1);
+
+                    float nLuma = max(giLuma(nL0.rgb), 1e-4);
+                    float3 nDir = nL1.xyz / nLuma;
+                    float nDirLen = length(nDir);
+                    if (nDirLen > 1.0) nDir /= nDirLen;
+
+                    float w = (0.35 + 0.65 * saturate(dot(nDir, d))) * transmittance;
+                    airL0 += nL0.rgb * w;
+                    airL1 += d * (giLuma(nL0.rgb) * w);
+                    airWeightSum += w;
+                }
+
+                float3 accL0 = directL0;
+                float3 accL1 = directL1;
+
+                // Normalize air weights so total propagation gain is strictly <= 1.0
+                if (airWeightSum > 1e-4)
+                {
+                    float norm = 1.0 / max(airWeightSum, 6.0 * 0.35);
+                    accL0 += airL0 * norm;
+                    accL1 += airL1 * norm;
+                }
+
+                // Average adjacent walls so 2-wall and 3-wall corners never amplify/diverge
+                if (wallCount > 0)
+                {
+                    float3 avgAlbedo = wallAlbedoSum / (float)wallCount;
+                    // Slight desaturation prevents neon corner clipping
+                    avgAlbedo = lerp(giLuma(avgAlbedo).xxx, avgAlbedo, 0.85);
+                    float3 prevSelfL0 = giPickFrom(_Store, v, 0).rgb;
+                    float3 incoming = directL0 + prevSelfL0 * 0.30;
+                    float3 wallBounce = incoming * avgAlbedo * (0.32 * _BounceBoost);
+                    accL0 += wallBounce;
+                    float dirLen = length(wallDirSum);
+                    if (dirLen > 1e-4)
+                        accL1 += (wallDirSum / dirLen) * giLuma(wallBounce);
+                }
+
+                // Apply decay and clamp for half-precision stability
+                accL0 = min(accL0 * _Decay, float3(32.0, 32.0, 32.0));
+                accL1 = clamp(accL1 * _Decay, float3(-32.0, -32.0, -32.0), float3(32.0, 32.0, 32.0));
+
+                // Alpha = 1.0 marks valid air voxel for trilinear sampling
                 return (elemX == 0) ? float4(accL0, 1.0) : float4(accL1, 0.0);
             }
             ENDCG

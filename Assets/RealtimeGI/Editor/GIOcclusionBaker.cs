@@ -64,10 +64,35 @@ namespace RealtimeGI.Editor
                             (z + 0.5f) * voxelSize.z
                         );
 
-                        bool blocked = Physics.CheckBox(center, voxelSize * 0.45f, Quaternion.identity);
+                        Collider[] hits = Physics.OverlapBox(center, voxelSize * 0.45f, Quaternion.identity);
+                        bool blocked = hits != null && hits.Length > 0;
                         Vector2Int p = VoxelToOccTexel(x, y, z);
-                        pixels[p.y * OCC_W + p.x] = blocked ? new Color(0.7f, 0.7f, 0.7f, 1f) : new Color(0f, 0f, 0f, 0f);
-                        if (blocked) solidCount++;
+                        if (blocked)
+                        {
+                            Color albedo = new Color(0.75f, 0.75f, 0.75f, 1f);
+                            int colorCount = 0;
+                            Color sum = Color.black;
+                            for (int h = 0; h < hits.Length; h++)
+                            {
+                                var rend = hits[h].GetComponent<Renderer>();
+                                if (rend != null && rend.sharedMaterial != null && rend.sharedMaterial.HasProperty("_Color"))
+                                {
+                                    Color mc = rend.sharedMaterial.GetColor("_Color").linear;
+                                    sum += mc;
+                                    colorCount++;
+                                }
+                            }
+                            if (colorCount > 0)
+                            {
+                                albedo = new Color(sum.r / colorCount, sum.g / colorCount, sum.b / colorCount, 1f);
+                            }
+                            pixels[p.y * OCC_W + p.x] = albedo;
+                            solidCount++;
+                        }
+                        else
+                        {
+                            pixels[p.y * OCC_W + p.x] = new Color(0f, 0f, 0f, 0f);
+                        }
                     }
                 }
             }

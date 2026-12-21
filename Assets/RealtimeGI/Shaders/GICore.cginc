@@ -2,8 +2,8 @@
 #define VRCHAT_REALTIME_GI_CORE_INCLUDED
 
 // 32x16x32 voxel grid packed into a 2D atlas with 4x4 Y-slices and 2x1 pixel packing
-// elemX == 0: float4(L0_R, L0_G, L0_B, 1.0)
-// elemX == 1: float4(L1_x, L1_y, L1_z, 0.0) (flux direction weighted by luminance)
+// elemX == 0: float4(L0_R, L0_G, L0_B, validAirMask)  (1.0 = air, 0.0 = solid)
+// elemX == 1: float4(L1_x, L1_y, L1_z, 0.0)           (flux direction weighted by luminance)
 #define GI_NX 32
 #define GI_NY 16
 #define GI_NZ 32
@@ -27,6 +27,12 @@ float4 _UdonGI_InvSize;  // xyz = 1 / volume size
 inline float giLuma(float3 c)
 {
     return dot(c, float3(0.299, 0.587, 0.114));
+}
+
+inline float3 giACESFilm(float3 x)
+{
+    x = max(x, 0.0);
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
 
 inline uint2 giVoxelToOccTexel(int3 v)
@@ -62,14 +68,15 @@ inline float3 giVoxelCenterWorld(int3 v, float3 volMin, float3 volSize)
     return volMin + uvw * volSize;
 }
 
-// Trilinear L1 SH sampling for world & avatar shaders
+// Validity-weighted trilinear L1 SH sampling (excludes solid voxels using L0.a)
 inline float3 sampleRealtimeGI(float3 worldPos, float3 worldNormal)
 {
     float3 volSize = 1.0 / max(_UdonGI_InvSize.xyz, float3(1e-5, 1e-5, 1e-5));
     float3 voxelSize = volSize / float3(GI_NX, GI_NY, GI_NZ);
 
     // Normal bias (0.55 voxel) to reduce light leaking across thin walls
-    float3 biasedPos = worldPos + normalize(worldNormal) * (voxelSize * 0.55);
+    float3 n = normalize(worldNormal);
+    float3 biasedPos = worldPos + n * (voxelSize * 0.55);
     float3 uvw = (biasedPos - _UdonGI_Min.xyz) * _UdonGI_InvSize.xyz;
 
     if (any(uvw < 0.0) || any(uvw > 1.0))
@@ -81,6 +88,7 @@ inline float3 sampleRealtimeGI(float3 worldPos, float3 worldNormal)
 
     float3 l0 = 0.0;
     float3 l1 = 0.0;
+    float wSum = 0.0;
 
     [unroll]
     for (int dz = 0; dz <= 1; dz++)
@@ -94,12 +102,21 @@ inline float3 sampleRealtimeGI(float3 worldPos, float3 worldNormal)
             for (int dx = 0; dx <= 1; dx++)
             {
                 float wx = (dx == 0) ? (1.0 - f.x) : f.x;
-                float w = wx * wy * wz;
                 int3 vc = v0 + int3(dx, dy, dz);
-                l0 += giPickFrom(_UdonGI_Store, vc, 0).rgb * w;
+                float4 s0 = giPickFrom(_UdonGI_Store, vc, 0);
+                // s0.a is 1.0 for air voxels and 0.0 for solid interior voxels
+                float w = wx * wy * wz * saturate(s0.a);
+                l0 += s0.rgb * w;
                 l1 += giPickFrom(_UdonGI_Store, vc, 1).xyz * w;
+                wSum += w;
             }
         }
+    }
+
+    if (wSum > 1e-4)
+    {
+        l0 /= wSum;
+        l1 /= wSum;
     }
 
     float luma = max(giLuma(l0), 1e-4);
@@ -107,8 +124,8 @@ inline float3 sampleRealtimeGI(float3 worldPos, float3 worldNormal)
     float fluxLen = length(fluxDir);
     float3 normDir = (fluxLen > 1e-4) ? (fluxDir / max(fluxLen, 1.0)) : float3(0.0, 0.0, 0.0);
 
-    // Incoming light opposes surface normal
-    float dirFactor = saturate(0.65 + 0.35 * dot(normDir, -normalize(worldNormal)));
+    // Stronger L1 directional contrast (incoming light opposes surface normal)
+    float dirFactor = lerp(0.30, 1.0, saturate(0.5 + 0.5 * dot(normDir, -n)));
     return max(l0 * dirFactor, 0.0);
 }
 
